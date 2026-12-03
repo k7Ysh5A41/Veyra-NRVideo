@@ -165,8 +165,10 @@ std::string uuid() {
     if (FAILED(CoCreateGuid(&id))) throw std::runtime_error("Failed to create Xbox device ID");
     wchar_t guid[40]{};
     if (!StringFromGUID2(id, guid, 40)) throw std::runtime_error("Failed to format Xbox device ID");
-    const std::wstring wide(guid);
-    return {wide.begin(), wide.end()};
+    char text[40]{};
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, guid, -1, text, sizeof(text), nullptr, nullptr))
+        throw std::runtime_error("Failed to encode Xbox device ID");
+    return text;
 }
 
 json responseJson(const HttpsResponse& response, const char* label) {
