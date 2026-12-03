@@ -144,7 +144,7 @@ bool WebRtcSession::start(Signaling& signaling, std::string* error, std::chrono:
     config.maxMessageSize = 256 * 1024;
     if (!bindAddress_.empty()) config.bindAddress = bindAddress_;
     auto connection = std::make_shared<rtc::PeerConnection>(config);
-    { std::lock_guard lock(gate_->mutex); pc_ = std::move(connection); }
+    { std::lock_guard lock(gate_->mutex); pc_ = connection; }
 
     pc_->onStateChange([this, gate=gate_](rtc::PeerConnection::State state) {
         std::lock_guard callbackLock(gate->mutex);if(!gate->open)return;
@@ -243,10 +243,11 @@ bool WebRtcSession::start(Signaling& signaling, std::string* error, std::chrono:
     if (!local) return fail("no local description");
     const std::string offer = withoutCandidates(std::string(*local));
     std::vector<IceCandidate> candidates;
+    const std::string usernameFragment = local->iceUfrag().value_or("");
     for (const auto& c : local->candidates()) {
         std::string text = c.candidate();
         if (text.rfind("a=", 0) == 0) text = text.substr(2);
-        candidates.push_back({text, c.mid(), c.mid() == "0" ? 0 : (c.mid() == "1" ? 1 : 2)});
+        candidates.push_back({text, c.mid(), c.mid() == "0" ? 0 : (c.mid() == "1" ? 1 : 2), usernameFragment});
         if (GetEnvironmentVariableA("VEYRA_XBOX_RTC_DEBUG", nullptr, 0) > 0) log::info("xbox", "local candidate [" + text + "] mid " + c.mid());
     }
     log::info("xbox", "offer codecs:\n" + describeCodecs(offer));
@@ -292,6 +293,16 @@ bool WebRtcSession::start(Signaling& signaling, std::string* error, std::chrono:
     std::unique_lock lock(mutex_);
     if (!changed_.wait_for(lock, timeout, [&] { return connected_.load() || failed_.load(); }) || !connected_)
         return fail(failed_ ? "the connection to the console failed (network or firewall)" : "timed out connecting to the console");
+    lock.unlock();
+    const auto family = [](const rtc::Candidate& candidate) {
+        const auto address = candidate.address();
+        if (!address || address->empty()) return "unknown";
+        if (address->starts_with("::ffff:")) return "IPv4-mapped";
+        return address->find(':') == std::string::npos ? "IPv4" : "IPv6";
+    };
+    rtc::Candidate localSelected, remoteSelected;
+    if (connection->getSelectedCandidatePair(&localSelected, &remoteSelected))
+        log::info("xbox-ice", std::string("selected route local=") + family(localSelected) + " remote=" + family(remoteSelected));
     return true;
 }
 

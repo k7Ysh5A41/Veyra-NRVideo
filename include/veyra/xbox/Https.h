@@ -25,6 +25,7 @@ struct HttpsRequest {
 struct HttpsResponse {
     int status = 0;
     std::string body;
+    std::string sessionId{}; // x-sessionid, when returned by SISU
 };
 
 struct NetworkError : std::runtime_error {

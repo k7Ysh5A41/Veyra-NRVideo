@@ -69,10 +69,45 @@ DialogLayer {
                 spacing: 6
                 VSpinner { visible: xbDialog.st.busy === true; Layout.alignment: Qt.AlignVCenter }
                 VButton { objectName: "xbox-signin"; visible: !xbDialog.st.signedIn; text: qsTr("登录"); primary: true; enabled: !xbDialog.st.busy; onClicked: xbDialog.xb.signIn() }
+                VButton {
+                    objectName: "xbox-webremote-signin"
+                    visible: !xbDialog.st.signedIn && !xbDialog.chooseForCapture
+                    text: qsTr("XboxWebRemote 登录")
+                    enabled: !xbDialog.st.busy
+                    onClicked: xbDialog.xb.beginWebSignIn()
+                }
                 VButton { visible: !!xbDialog.st.signedIn; text: qsTr("退出登录"); ghost: true; enabled: !xbDialog.st.busy; onClicked: xbDialog.xb.signOut() }
             }
         }
     }
+    ColumnLayout {
+        visible: !!xbDialog.st.webLoginPending && !xbDialog.st.signedIn
+        Layout.fillWidth: true
+        TextField {
+            id: webCallback
+            objectName: "xbox-webremote-callback"
+            Layout.fillWidth: true
+            placeholderText: qsTr("粘贴 ms-xal 登录回调地址")
+            echoMode: TextInput.Password
+            onAccepted: webConfirm.clicked()
+            onVisibleChanged: if (!visible) clear()
+        }
+        RowLayout {
+            VButton {
+                text: qsTr("重新打开微软登录页")
+                ghost: true
+                onClicked: xbDialog.xb.openSignInPage()
+            }
+            VButton {
+                id: webConfirm
+                text: qsTr("验证并登录")
+                primary: true
+                enabled: webCallback.length > 0 && !xbDialog.st.busy
+                onClicked: xbDialog.xb.completeWebSignIn(webCallback.text)
+            }
+        }
+    }
+
     // The device code, large, with the page to type it into.
     Rectangle {
         visible: (xbDialog.st.code || "").length > 0

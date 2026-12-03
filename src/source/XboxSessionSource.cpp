@@ -289,7 +289,7 @@ void XboxSessionSource::run(XboxConnectDesc desc) {
         setState(XboxStats::State::Starting, L"正在登录 Xbox 串流服务…");
         const xbox::StreamingAccess access = p.desc.account->streamingAccess();
         p.http = xbox::makeWinHttpTransport(&cancel_);
-        p.api = std::make_unique<xbox::StreamApi>(p.http, access.host, access.gsToken);
+        p.api = std::make_unique<xbox::StreamApi>(p.http, access.host, access.gsToken, access.webRemote);
         p.host = access.host;
         p.gsToken = access.gsToken;
         log::info("xbox", "streaming region " + access.regionName + " host " + access.host);

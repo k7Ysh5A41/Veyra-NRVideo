@@ -48,7 +48,7 @@ void check(bool ok, const char* what) {
 // ---------------------------------------------------------------- scripted HTTPS
 
 struct FakeTransport final : HttpsTransport {
-    struct Reply { std::string host, path; int status; std::string body; };
+    struct Reply { std::string host, path; int status; std::string body; std::string sessionId{}; };
     std::deque<Reply> script;
     std::vector<HttpsRequest> seen;
     std::mutex mutex;
@@ -61,7 +61,7 @@ struct FakeTransport final : HttpsTransport {
         if (reply.host != r.host || reply.path != r.path) return {598, "unexpected request " + r.method + " " + r.host + r.path + " (wanted " + reply.host + reply.path + ")"};
         script.pop_front();
         if (beforeReply) beforeReply();
-        return {reply.status, reply.body};
+        return {reply.status, reply.body, reply.sessionId};
     }
     void add(std::string host, std::string path, int status, std::string body) { script.push_back({std::move(host), std::move(path), status, std::move(body)}); }
 };
@@ -263,6 +263,62 @@ void apiTests() {
 }
 
 // ---------------------------------------------------------------- sign-in
+
+void webRemoteTests() {
+    const auto dir = std::filesystem::temp_directory_path() / ("veyra-xbox-webremote-" + std::to_string(GetCurrentProcessId()));
+    const auto file = dir / "account.bin";
+    auto http = std::make_shared<FakeTransport>();
+    constexpr int64_t now = 1'800'000'000;
+    Account account(http, file);
+    account.setClock([] { return now; });
+
+    http->add("device.auth.xboxlive.com", "/device/authenticate", 200, R"({"Token":"DEV"})");
+    http->script.push_back({"sisu.xboxlive.com", "/authenticate", 200,
+        R"({"MsaOauthRedirect":"https://login.live.com/oauth20_authorize.srf","MsaRequestParameters":{"p":"one+two"}})", "SESSION"});
+    check(account.beginWebSignIn(*http).ends_with("?p=one%2Btwo"), "SISU URL encodes query values");
+    const auto device = json::parse(http->seen[0].body);
+    const auto login = json::parse(http->seen[1].body);
+    check(device["Properties"]["ProofKey"]["x"].get<std::string>().size() == 43
+        && login["Query"]["code_challenge"].get<std::string>().size() == 43
+        && http->seen[0].headers.at("Signature").size() == 104,
+        "signed XboxWebRemote login uses a P-256 proof key, P1363 signature and PKCE S256");
+    bool invalid = false;
+    try { account.finishWebSignIn(*http, "CODE", "wrong"); } catch (const std::runtime_error&) { invalid = true; }
+    check(invalid && http->seen.size() == 2, "mismatched OAuth state rejected before a token request");
+
+    http->add("login.live.com", "/oauth20_token.srf", 200, R"({"access_token":"WEBAT","refresh_token":"WEBRT"})");
+    http->add("sisu.xboxlive.com", "/authorize", 200, R"({"UserToken":{"Token":"UT","NotAfter":"2032-01-01T00:00:00Z"}})");
+    account.finishWebSignIn(*http, "CODE", login["Query"]["state"].get<std::string>());
+    check(account.signedIn() && loadTokens(file)->webRemoteProof.size() > 100
+        && http->seen[2].body.find("client_id=000000004c20a908&code=CODE&code_verifier=") == 0
+        && json::parse(http->seen[3].body)["SessionId"] == "SESSION",
+        "matching callback exchanges the code, forwards the SISU session and saves the protected proof");
+
+    http->add("xsts.auth.xboxlive.com", "/xsts/authorize", 200, R"({"Token":"XSTS"})");
+    http->add("xhome.gssv-play-prod.xboxlive.com", "/v2/login/user", 200,
+        R"({"gsToken":"GS","offeringSettings":{"regions":[{"baseUri":"https://home.xboxlive.com","isDefault":true}]}})");
+    check(account.streamingAccess().webRemote && http->seen[4].headers.contains("Signature"),
+        "signed XSTS enters the browser-compatible stream path");
+    http->add("login.live.com", "/oauth20_token.srf", 200, R"({"lpt":"TRANSFER"})");
+    check(account.transferToken() == "TRANSFER", "XboxWebRemote console handshake uses the lpt field");
+
+    const std::string ice4 = "candidate:1 1 UDP 100 192.0.2.4 9002 typ host";
+    const std::string ice6 = "candidate:2 1 UDP 200 2001:db8::7 9002 typ host";
+    const std::string path = "/v5/sessions/home/WEB/ice";
+    http->add("home.xboxlive.com", path, 200, "{}");
+    const json exchange = json::array({{{"candidate", ice4},{"sdpMid","0"}},{{"candidate", ice6},{"sdpMid","0"}}});
+    http->add("home.xboxlive.com", path, 200, json{{"exchangeResponse",exchange.dump()}}.dump());
+    StreamApi session(http, "home.xboxlive.com", "GS", true);
+    const auto remote = session.exchangeIce("WEB", {{ice4,"0",0,"ufrag"},{ice6,"0",0,"ufrag"}});
+    const auto sent = json::parse(http->seen[http->seen.size() - 2].body);
+    check(remote.size() == 2 && remote[1].candidate == ice6
+        && json::parse(sent["candidates"][1].get<std::string>())["usernameFragment"] == "ufrag",
+        "XboxWebRemote ICE keeps IPv4 and native IPv6, including browser candidate wire shape");
+
+    account.signOut();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
 
 void accountTests() {
     const auto dir = std::filesystem::temp_directory_path() / ("veyra-xbox-test-" + std::to_string(GetCurrentProcessId()));
@@ -884,6 +940,7 @@ int main(int argc, char** argv) {
     protocolTests();
     apiTests();
     accountTests();
+    webRemoteTests();
     videoRtpWindowTests();
     webrtcTests();
     videoPreferenceTests(1920, 1080, false); // Auto

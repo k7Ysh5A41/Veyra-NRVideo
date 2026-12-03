@@ -11,6 +11,7 @@ find_package(nlohmann_json CONFIG REQUIRED)
 add_library(veyra_xbox_protocol STATIC
   "${VEYRA_ROOT}/src/xbox/Https.cpp"
   "${VEYRA_ROOT}/src/xbox/Account.cpp"
+  "${VEYRA_ROOT}/src/xbox/WebRemoteAuth.cpp"
   "${VEYRA_ROOT}/src/xbox/StreamApi.cpp"
   "${VEYRA_ROOT}/src/xbox/WebRtcSession.cpp")
 target_compile_features(veyra_xbox_protocol PUBLIC cxx_std_20)
@@ -19,7 +20,7 @@ target_compile_definitions(veyra_xbox_protocol PRIVATE NOMINMAX WIN32_LEAN_AND_M
 target_include_directories(veyra_xbox_protocol PUBLIC "${VEYRA_ROOT}/include")
 target_link_libraries(veyra_xbox_protocol
   PUBLIC LibDataChannel::LibDataChannel nlohmann_json::nlohmann_json veyra_base
-  PRIVATE winhttp crypt32 shell32 ole32 ws2_32)
+  PRIVATE winhttp crypt32 shell32 ole32 ws2_32 bcrypt)
 veyra_apply_warnings(veyra_xbox_protocol)
 
 add_executable(veyra_xbox_tests "${VEYRA_ROOT}/tests/xbox/XboxTests.cpp")

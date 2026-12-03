@@ -68,6 +68,19 @@ public:
         DWORD status = 0, size = sizeof(status);
         WinHttpQueryHeaders(handle.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
         response.status = int(status);
+        if (request.host == "sisu.xboxlive.com" && request.path == "/authenticate") {
+            wchar_t session[256]{};
+            DWORD length = sizeof(session);
+            if (WinHttpQueryHeaders(handle.h, WINHTTP_QUERY_CUSTOM, L"x-sessionid", session, &length, WINHTTP_NO_HEADER_INDEX)) {
+                const int bytes = WideCharToMultiByte(CP_UTF8, 0, session, -1, nullptr, 0, nullptr, nullptr);
+                if (bytes > 1) {
+                    std::string value(size_t(bytes), '\0');
+                    WideCharToMultiByte(CP_UTF8, 0, session, -1, value.data(), bytes, nullptr, nullptr);
+                    value.pop_back();
+                    response.sessionId = std::move(value);
+                }
+            }
+        }
         for (;;) {
             checkCancel();
             DWORD available = 0;

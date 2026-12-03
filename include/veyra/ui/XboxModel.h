@@ -41,6 +41,8 @@ public:
 
     Q_INVOKABLE void load();
     Q_INVOKABLE void signIn();
+    Q_INVOKABLE void beginWebSignIn();
+    Q_INVOKABLE void completeWebSignIn(const QString& callback);
     Q_INVOKABLE void openSignInPage();
     Q_INVOKABLE void signOut();
     Q_INVOKABLE void refresh();
@@ -67,7 +69,7 @@ private:
     LaunchFn launch_;
     std::shared_ptr<xbox::Account> account_;
     QVariantList consoles_;
-    QString selected_, status_, code_, verificationUri_, lastId_, lastName_;
+    QString selected_, status_, code_, verificationUri_, webLoginUrl_, lastId_, lastName_;
     bool busy_ = false, gamepad_ = true, softwareDecode_ = false, loaded_ = false, streamActive_ = false, signingIn_ = false;
     bool d3d11Decode_ = false;
     xbox::StreamResolution resolution_ = xbox::StreamResolution::Auto;

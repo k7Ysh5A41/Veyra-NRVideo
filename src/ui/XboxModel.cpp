@@ -9,6 +9,7 @@
 #include <QMetaObject>
 #include <QSaveFile>
 #include <QUrl>
+#include <QUrlQuery>
 #include <chrono>
 
 #include "veyra/Log.h"
@@ -92,7 +93,7 @@ void XboxModel::saveSettings() const {
 QVariantMap XboxModel::state() const {
     return QVariantMap{
         {"signedIn", account_->signedIn()}, {"busy", busy_}, {"status", status_}, {"code", code_},
-        {"verificationUri", verificationUri_}, {"signingIn", signingIn_}, {"selected", selected_}, {"gamepad", gamepad_},
+        {"verificationUri", verificationUri_}, {"webLoginPending", !webLoginUrl_.isEmpty()}, {"signingIn", signingIn_}, {"selected", selected_}, {"gamepad", gamepad_},
         {"streaming", streamActive_}, {"stream", stream_}, {"lastLabel", lastName_}, {"softwareDecode", softwareDecode_},
         {"d3d11Decode", d3d11Decode_}, {"resolution", int(resolution_)},
     };
@@ -123,6 +124,7 @@ void XboxModel::startJob(const QString& status, std::function<std::function<void
 
 void XboxModel::cancel() {
     cancel_ = true;
+    webLoginUrl_.clear();
     if (busy_) { status_ = tr("正在取消…"); emit changed(); }
 }
 
@@ -133,6 +135,8 @@ void XboxModel::load() {
 }
 
 void XboxModel::signIn() {
+    if (busy_ || account_->signedIn()) return;
+    webLoginUrl_.clear();
     signingIn_ = true;
     code_.clear();
     startJob(tr("正在向微软请求登录码…"), [this](const std::atomic<bool>& cancel) -> std::function<void()> {
@@ -164,7 +168,7 @@ void XboxModel::signIn() {
         }
         // Signed in: prove the streaming sign-in works and read the consoles straight away.
         const xbox::StreamingAccess access = account_->streamingAccess();
-        const auto list = xbox::StreamApi(xbox::makeWinHttpTransport(&cancel), access.host, access.gsToken).consoles();
+        const auto list = xbox::StreamApi(xbox::makeWinHttpTransport(&cancel), access.host, access.gsToken, access.webRemote).consoles();
         QVariantList consoles;
         for (const auto& c : list)
             consoles << QVariantMap{{"id", qs(c.serverId)}, {"name", qs(c.name)}, {"type", typeText(c.consoleType)}, {"power", powerText(c.powerState)}};
@@ -180,7 +184,46 @@ void XboxModel::signIn() {
     });
 }
 
+void XboxModel::beginWebSignIn() {
+    if (busy_ || account_->signedIn()) return;
+    webLoginUrl_.clear();
+    code_.clear();
+    startJob(tr("正在准备 XboxWebRemote 登录…"), [this](const std::atomic<bool>& cancel) -> std::function<void()> {
+        const QString url = qs(account_->beginWebSignIn(*xbox::makeWinHttpTransport(&cancel)));
+        if (cancel) return [this] { status_ = tr("已取消登录。"); };
+        return [this, url] {
+            webLoginUrl_ = url;
+            status_ = tr("在微软网页登录。完成后，把完整的 ms-xal:// 回调地址粘贴到这里。");
+            openSignInPage();
+        };
+    });
+}
+
+void XboxModel::completeWebSignIn(const QString& callback) {
+    if (busy_ || webLoginUrl_.isEmpty() || account_->signedIn()) return;
+    const auto url = QUrl(callback.trimmed(), QUrl::StrictMode);
+    const QString expected(QString::fromLatin1(xbox::webremote::redirectUri));
+    const QUrl redirect(expected);
+    const QUrlQuery query(url);
+    const auto code = query.allQueryItemValues(QStringLiteral("code"), QUrl::FullyDecoded);
+    const auto state = query.allQueryItemValues(QStringLiteral("state"), QUrl::FullyDecoded);
+    if (!url.isValid() || url.scheme() != redirect.scheme() || url.authority() != redirect.authority()
+        || (!url.path().isEmpty() && url.path() != QLatin1String("/")) || url.hasFragment()
+        || code.size() != 1 || state.size() != 1 || code.front().isEmpty() || state.front().isEmpty()) {
+        status_ = tr("请粘贴这次微软授权返回的完整回调地址，地址须包含 code 和 state。");
+        emit changed();
+        return;
+    }
+    webLoginUrl_.clear();
+    startJob(tr("正在验证 XboxWebRemote 登录…"), [this, code = code.front(), state = state.front()]
+        (const std::atomic<bool>& cancel) -> std::function<void()> {
+        account_->finishWebSignIn(*xbox::makeWinHttpTransport(&cancel), code.toStdString(), state.toStdString());
+        return [this] { refresh(); };
+    });
+}
+
 void XboxModel::openSignInPage() {
+    if (!webLoginUrl_.isEmpty()) { QDesktopServices::openUrl(QUrl(webLoginUrl_)); return; }
     QDesktopServices::openUrl(QUrl(verificationUri_.isEmpty() ? QStringLiteral("https://www.microsoft.com/link") : verificationUri_));
 }
 
@@ -200,7 +243,7 @@ void XboxModel::refresh() {
     if (!account_->signedIn()) { emit changed(); return; }
     startJob(tr("正在读取主机列表…"), [this](const std::atomic<bool>& cancel) -> std::function<void()> {
         const xbox::StreamingAccess access = account_->streamingAccess();
-        const auto list = xbox::StreamApi(xbox::makeWinHttpTransport(&cancel), access.host, access.gsToken).consoles();
+        const auto list = xbox::StreamApi(xbox::makeWinHttpTransport(&cancel), access.host, access.gsToken, access.webRemote).consoles();
         QVariantList consoles;
         for (const auto& c : list)
             consoles << QVariantMap{{"id", qs(c.serverId)}, {"name", qs(c.name)}, {"type", typeText(c.consoleType)}, {"power", powerText(c.powerState)}};

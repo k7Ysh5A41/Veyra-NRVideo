@@ -19,6 +19,18 @@ using json = nlohmann::json;
 // What the session API expects to hear about the client (Greenlight sends the same).
 const char* kDeviceInfo = R"({"appInfo":{"env":{"clientAppId":"Microsoft.GamingApp","clientAppType":"native","clientAppVersion":"2203.1001.4.0","clientSdkVersion":"8.5.2","httpEnvironment":"prod","sdkInstallId":""}},"dev":{"hw":{"make":"Microsoft","model":"Surface Pro","sdktype":"native"},"os":{"name":"Windows 11","ver":"22631.2715","platform":"desktop"},"displayInfo":{"dimensions":{"widthInPixels":1920,"heightInPixels":1080},"pixelDensity":{"dpiX":1,"dpiY":1}}}})";
 
+std::string webDeviceInfo(const char* os = "windows") {
+    return json{
+        {"appInfo", {{"env", {{"clientAppId", "www.xbox.com"}, {"clientAppType", "browser"},
+            {"clientAppVersion", "29.9.35"}, {"clientSdkVersion", "10.6.8"}, {"httpEnvironment", "prod"}, {"sdkInstallId", ""}}}}},
+        {"dev", {{"hw", {{"make", "Microsoft"}, {"model", "unknown"}, {"platformType", "desktop"}, {"sdktype", "web"}}},
+                 {"os", {{"name", os}, {"ver", "22631.2715"}, {"platform", "desktop"}}},
+                 {"displayInfo", {{"dimensions", {{"widthInPixels", 4096}, {"heightInPixels", 2160}}},
+                                  {"pixelDensity", {{"dpiX", 1}, {"dpiY", 1}}}}},
+                 {"browser", {{"browserName", "edge"}, {"browserVersion", "140.0.3485.66"}}}}}
+    }.dump();
+}
+
 json parse(const HttpsResponse& response, const std::string& what) {
     try {
         return json::parse(response.body);
@@ -52,8 +64,8 @@ std::string serviceError(const json& response) {
 
 } // namespace
 
-StreamApi::StreamApi(std::shared_ptr<HttpsTransport> transport, std::string host, std::string gsToken)
-    : http_(std::move(transport)), host_(std::move(host)), token_(std::move(gsToken)) {}
+StreamApi::StreamApi(std::shared_ptr<HttpsTransport> transport, std::string host, std::string gsToken, bool webRemote)
+    : http_(std::move(transport)), host_(std::move(host)), token_(std::move(gsToken)), webRemote_(webRemote) {}
 
 HttpsResponse StreamApi::call(const std::string& method, const std::string& path, const std::string& body,
                               const std::map<std::string, std::string>& extraHeaders) {
@@ -64,6 +76,11 @@ HttpsResponse StreamApi::call(const std::string& method, const std::string& path
     if (method == "DELETE") r.timeoutMs = 3500;
     r.headers["Content-Type"] = "application/json";
     r.headers["Authorization"] = "Bearer " + token_;
+    if (webRemote_) {
+        r.headers["Accept"] = "application/json";
+        r.headers["X-Gssv-Client"] = "XboxComBrowser";
+        r.headers["X-MS-Device-Info"] = webDeviceInfo();
+    }
     for (const auto& [k, v] : extraHeaders) r.headers[k] = v;
     if (method == "POST") r.body = body.empty() ? "{}" : body;
     const HttpsResponse response = http_->send(r);
@@ -88,7 +105,7 @@ std::vector<Console> StreamApi::parseConsoles(const std::string& body) {
 }
 
 std::vector<Console> StreamApi::consoles() {
-    const HttpsResponse response = call("GET", "/v6/servers/home", "");
+    const HttpsResponse response = call("GET", webRemote_ ? "/v6/servers/home?mr=50" : "/v6/servers/home", "");
     try {
         return parseConsoles(response.body);
     } catch (const json::exception&) {
@@ -97,7 +114,7 @@ std::vector<Console> StreamApi::consoles() {
 }
 
 std::string StreamApi::play(const std::string& serverId, const std::string& locale, bool controlOnly, StreamResolution resolution) {
-    const json body = {
+    json body = {
         {"titleId", ""}, {"systemUpdateGroup", ""}, {"clientSessionId", ""},
         {"settings", {{"nanoVersion", "V3;WebrtcTransport.dll"}, {"enableTextToSpeech", false}, {"highContrast", 0},
                       {"locale", locale}, {"useIceConnection", false}, {"timezoneOffsetMinutes", 480},
@@ -105,7 +122,11 @@ std::string StreamApi::play(const std::string& serverId, const std::string& loca
         {"serverId", serverId}, {"fallbackRegionNames", json::array()},
     };
     std::string deviceInfo = kDeviceInfo;
-    if (controlOnly) {
+    if (webRemote_) {
+        const auto* os = controlOnly ? "android" : resolution == StreamResolution::QuadHd ? "tizen" : "windows";
+        body["settings"]["osName"] = os;
+        deviceInfo = webDeviceInfo(os);
+    } else if (controlOnly) {
         // Greenlight 58e832a1 requests the 720p profile with this OS name.
         auto device = json::parse(deviceInfo);
         device["dev"]["os"]["name"] = "android";
@@ -167,7 +188,7 @@ std::string StreamApi::getExchange(const std::string& path) {
 }
 
 std::string StreamApi::exchangeSdp(const std::string& sessionId, const std::string& offerSdp) {
-    const json body = {
+    json body = {
         {"messageType", "offer"}, {"sdp", offerSdp},
         {"configuration", {
             {"chatConfiguration", {{"bytesPerSample", 2}, {"expectedClipDurationMs", 20},
@@ -180,6 +201,7 @@ std::string StreamApi::exchangeSdp(const std::string& sessionId, const std::stri
         }},
     };
     const std::string path = "/v5/sessions/home/" + sessionId + "/sdp";
+    if (webRemote_) body["requestId"] = "1";
     call("POST", path, body.dump());
     const std::string exchange = getExchange(path);
     json answer;
@@ -220,6 +242,7 @@ std::vector<IceCandidate> StreamApi::parseIce(const std::string& exchangeRespons
     for (const auto& c : list) {
         IceCandidate candidate;
         candidate.candidate = text(c, "candidate");
+        candidate.usernameFragment = text(c, "usernameFragment");
         if (candidate.candidate.empty() || candidate.candidate == "a=end-of-candidates") continue;
         candidate.sdpMid = text(c, "sdpMid");
         if (candidate.sdpMid.empty()) candidate.sdpMid = c.contains("sdpMid") && c["sdpMid"].is_number_integer() ? c["sdpMid"].dump() : "0";
@@ -246,9 +269,19 @@ std::vector<IceCandidate> StreamApi::parseIce(const std::string& exchangeRespons
 
 std::vector<IceCandidate> StreamApi::exchangeIce(const std::string& sessionId, const std::vector<IceCandidate>& local) {
     json candidates = json::array();
-    for (const auto& c : local) candidates.push_back({{"candidate", c.candidate}, {"sdpMid", c.sdpMid}, {"sdpMLineIndex", c.sdpMLineIndex}});
+    for (const auto& c : local) {
+        json item = {{"candidate", c.candidate}, {"sdpMid", c.sdpMid}, {"sdpMLineIndex", c.sdpMLineIndex}};
+        if (webRemote_) {
+            item["usernameFragment"] = c.usernameFragment;
+            candidates.push_back(item.dump());
+        } else {
+            candidates.push_back(std::move(item));
+        }
+    }
     const std::string path = "/v5/sessions/home/" + sessionId + "/ice";
-    call("POST", path, json{{"messageType", "iceCandidate"}, {"candidate", candidates}}.dump());
+    const json body = webRemote_ ? json{{"candidates", candidates}}
+                                 : json{{"messageType", "iceCandidate"}, {"candidate", candidates}};
+    call("POST", path, body.dump());
     try {
         return parseIce(getExchange(path));
     } catch (const json::exception&) {

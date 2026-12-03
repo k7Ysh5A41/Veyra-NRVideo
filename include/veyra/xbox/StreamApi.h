@@ -31,11 +31,12 @@ struct IceCandidate {
     std::string candidate;      // "a=candidate:..." as the service sends it
     std::string sdpMid;
     int sdpMLineIndex = 0;
+    std::string usernameFragment{};
 };
 
 class StreamApi {
 public:
-    StreamApi(std::shared_ptr<HttpsTransport> transport, std::string host, std::string gsToken);
+    StreamApi(std::shared_ptr<HttpsTransport> transport, std::string host, std::string gsToken, bool webRemote = false);
 
     std::vector<Console> consoles();
     // Starts a session on a console; returns the session id.
@@ -68,6 +69,7 @@ private:
 
     std::shared_ptr<HttpsTransport> http_;
     std::string host_, token_;
+    bool webRemote_ = false;
     int retryDelayMs_ = 750;
 };
 

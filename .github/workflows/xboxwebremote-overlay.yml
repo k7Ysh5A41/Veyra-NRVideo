@@ -1,0 +1,183 @@
+name: XboxWebRemote Windows overlay
+
+on:
+  push:
+    branches: ['codex/xboxwebremote-native-win64']
+    paths:
+      - '.github/workflows/xboxwebremote-overlay.yml'
+      - 'src/xbox/**'
+      - 'src/ui/XboxModel.cpp'
+      - 'qml/Veyra/XboxSourceDialog.qml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xboxwebremote-overlay-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: 2
+  VCPKG_COMMIT: 30ef65cad98f08e7197c9a1656fbd871bcb72f2d   # = vcpkg.json builtin-baseline
+  QT_VERSION: '6.8.3'
+  CARGO_C_VERSION: '0.10.26'
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: pwsh -NoProfile -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
+        with:
+          persist-credentials: false
+
+      - name: Stage pinned SDK headers and import libraries
+        run: |
+          if (Test-Path third_party_local) { throw 'third_party_local must not be tracked in Git' }
+          scripts/ci/fetch-sdks.ps1 -VeyraRoot . -WorkRoot C:\sdk-src -ManifestOut C:\sdk-manifest.json
+
+      - name: Install Qt ${{ env.QT_VERSION }}
+        uses: jurplel/install-qt-action@d325aaf2a8baeeda41ad0b5d39f84a6af9bcf005 # v4.3.0
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: win64_msvc2022_64
+          cache: false
+
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Restore cargo-c
+        id: cargo-c-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~\.cargo\bin\cargo-c*
+          key: cargo-c-${{ env.CARGO_C_VERSION }}-v1
+
+      - name: Build libdovi 3.4.0 from source
+        run: |
+          if ('${{ steps.cargo-c-cache.outputs.cache-hit }}' -ne 'true') {
+            cargo install cargo-c --version $env:CARGO_C_VERSION --locked
+          }
+          Push-Location (Join-Path $env:DOVI_SOURCE 'dolby_vision')
+          cargo cinstall --release --locked --prefix C:\dovi --library-type cdylib
+          Pop-Location
+          # find_library() looks for dovi.lib; cargo-c names the MSVC import library dovi.dll.lib.
+          if (-not (Test-Path C:\dovi\lib\dovi.lib) -and (Test-Path C:\dovi\lib\dovi.dll.lib)) {
+            Copy-Item C:\dovi\lib\dovi.dll.lib C:\dovi\lib\dovi.lib
+          }
+          if (-not (Test-Path C:\dovi\include\libdovi\rpu_parser.h)) { throw 'libdovi header missing' }
+          Get-ChildItem C:\dovi -Recurse -File | Select-Object -ExpandProperty FullName
+
+      - name: Save cargo-c
+        if: steps.cargo-c-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~\.cargo\bin\cargo-c*
+          key: cargo-c-${{ env.CARGO_C_VERSION }}-v1
+
+      - name: Fetch vcpkg at the builtin-baseline and prepare the patched FFmpeg port
+        run: |
+          git init -q C:\v
+          git -C C:\v remote add origin https://github.com/microsoft/vcpkg.git
+          git -C C:\v fetch -q --depth 1 origin $env:VCPKG_COMMIT
+          git -C C:\v -c advice.detachedHead=false checkout -q FETCH_HEAD
+          C:\v\bootstrap-vcpkg.bat -disableMetrics
+          python scripts/ci/make-ffmpeg-overlay.py C:\v . C:\vcpkg-overlay
+          $all = (Get-ChildItem C:\vcpkg-overlay -Recurse -File | Get-FileHash | ForEach-Object Hash) -join ''
+          "OVERLAY_HASH=$([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($all))))" >> $env:GITHUB_ENV
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: C:\vcache
+          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.OVERLAY_HASH }}-v1
+
+      - name: Build FFmpeg 9.0.2 (slices256, deinterlace, D3D12VA reference pool), dav1d, zlib and libass
+        env:
+          VCPKG_BINARY_SOURCES: clear;files,C:\vcache,readwrite
+          VCPKG_DISABLE_METRICS: '1'
+        run: |
+          New-Item -ItemType Directory -Force C:\vcache | Out-Null
+          # --classic: vcpkg.json in the repo root would otherwise force manifest mode.
+          C:\v\vcpkg.exe install --classic --overlay-ports=C:\vcpkg-overlay --clean-after-build `
+            'ffmpeg[core,avcodec,avformat,avfilter,swresample,swscale,dav1d,zlib]:x64-windows' `
+            'libass:x64-windows-static'
+          C:\v\vcpkg.exe install --classic --overlay-ports=scripts/xbox/vcpkg-overlay --clean-after-build `
+            'libdatachannel[srtp]:x64-windows-static' 'opus:x64-windows-static' `
+            'nlohmann-json:x64-windows-static' 'sdl3:x64-windows-static'
+          $list = C:\v\vcpkg.exe list --classic
+          $list | Set-Content -Encoding utf8 C:\vcpkg-list.txt
+          $list | Write-Host
+          if (-not ($list -match '^ffmpeg:x64-windows')) { throw 'ffmpeg not installed' }
+
+      - name: Save vcpkg binary cache
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: C:\vcache
+          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.OVERLAY_HASH }}-v1
+
+      - name: Stage CUDA driver headers (native VFG and VFX SR)
+        run: |
+          # Headers only, from NVIDIA's PyPI wheel; without cuda.h both backends compile out.
+          python -m pip install --no-deps --only-binary=:all: --target C:\cuda-hdr nvidia-cuda-runtime-cu12==12.8.90
+          if (-not (Test-Path C:\cuda-hdr\nvidia\cuda_runtime\include\cuda.h)) { throw 'cuda.h missing' }
+
+      - name: Configure (preset x64-release)
+        run: |
+          $prefix = "C:/v/installed/x64-windows-static"
+          $cmakePath = "$env:QT_ROOT_DIR;$prefix"
+          cmake --preset x64-release -B C:\b `
+            -DVEYRA_BUILD_QML_UI=ON `
+            -DVEYRA_ENABLE_XBOX=ON `
+            -DVEYRA_ENABLE_DLSS_SR=ON `
+            -DVEYRA_ENABLE_DLSS_FG=ON `
+            -DVEYRA_ENABLE_NVOF=ON `
+            -DVEYRA_ENABLE_EXPERIMENTAL_DLSSNR=ON `
+            "-DVEYRA_DLSS_SDK_ROOT=$((Resolve-Path third_party_local/nvidia/DLSS_SDK_310.9.16).Path)" `
+            -DVEYRA_FFMPEG_ROOT=C:/v/installed/x64-windows `
+            -DVEYRA_LIBASS_ROOT=C:/v/installed/x64-windows-static `
+            -DVEYRA_LIBDOVI_ROOT=C:/dovi `
+            -DVEYRA_CUDA_DRIVER_INCLUDE_DIR=C:/cuda-hdr/nvidia/cuda_runtime/include `
+            "-DCMAKE_PREFIX_PATH=$cmakePath"
+
+      - name: Compile Veyra and run Xbox protocol tests
+        run: |
+          cmake --build C:\b --parallel 2 --target veyra_xbox_tests veyra_qml_ui
+          & C:\b\veyra_xbox_tests.exe
+
+      - name: Package the portable overlay
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'overlay'
+          $release = Join-Path $stage 'versions\2.2.3'
+          New-Item -ItemType Directory -Force "$release\qml\Veyra","$release\licenses\xbox" | Out-Null
+          Copy-Item C:\b\veyra_qml_ui.exe $release
+          Copy-Item qml/Veyra/XboxSourceDialog.qml "$release\qml\Veyra"
+          Copy-Item licenses/xbox/xboxwebremote-MIT.txt "$release\licenses\xbox"
+          Copy-Item THIRD_PARTY_NOTICES.md $release
+          @"
+          Open the Veyra 2.2.3 portable directory (the folder containing Veyra.exe).
+          Close Veyra and extract the versions folder over that directory.
+          In Xbox Streaming, choose XboxWebRemote Sign-in after signing out of any existing session.
+          GPU runtimes and shaders use the files in the matching Veyra 2.2.3 portable base.
+          This build has Xbox enabled. The CI build omits the PS5 and Moonlight backends.
+          Source: https://github.com/$env:GITHUB_REPOSITORY/tree/$env:GITHUB_SHA
+          "@ | Set-Content -Encoding utf8 "$stage\XboxWebRemote-Update.txt"
+          $out = "C:\out"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $archive = Join-Path $out 'Veyra-2.2.3-XboxWebRemote-Win64-Overlay.zip'
+          Compress-Archive -Path "$stage\*" -DestinationPath $archive
+          (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() |
+            Set-Content -Encoding ascii "$archive.sha256"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v6.0.0
+        with:
+          name: Veyra-2.2.3-XboxWebRemote-Win64-Overlay
+          path: C:\out\*
+          if-no-files-found: error

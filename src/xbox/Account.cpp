@@ -126,6 +126,7 @@ std::optional<SavedTokens> loadTokens(const std::filesystem::path& file) {
         t.accessToken = j.value("access", "");
         t.accessExpiresAt = j.value("accessExpires", int64_t(0));
         t.userHash = j.value("uhs", "");
+        t.webRemoteProof = j.value("webRemoteProof", "");
         if (t.refreshToken.empty()) return std::nullopt;
         return t;
     } catch (const json::exception&) {
@@ -148,8 +149,10 @@ bool saveTokens(const std::filesystem::path& file, const SavedTokens& tokens) {
         out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
         if (!out) return false;
     }
-    std::filesystem::rename(temp, file, ec);
-    return !ec;
+    if (MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return true;
+    std::filesystem::remove(temp, ec);
+    return false;
 }
 
 std::wstring describeXboxError(const std::string& responseBody) {
@@ -181,6 +184,7 @@ bool Account::signedIn() const {
 void Account::signOut() {
     std::lock_guard lock(mutex_);
     tokens_.reset();
+    webLogin_.reset();
     signedIn_ = false;
     userToken_.clear();
     streaming_.reset();
@@ -218,6 +222,7 @@ SignInPoll Account::pollSignIn(const DeviceCode& code, std::string* detail) {
         if (t.refreshToken.empty() || t.accessToken.empty()) return SignInPoll::Failed;
         std::lock_guard lock(mutex_);
         tokens_ = std::move(t);
+        webLogin_.reset();
         signedIn_ = true;
         userToken_.clear();
         streaming_.reset();
@@ -233,12 +238,53 @@ SignInPoll Account::pollSignIn(const DeviceCode& code, std::string* detail) {
     return SignInPoll::Failed;
 }
 
+std::string Account::beginWebSignIn(HttpsTransport& transport) {
+    std::lock_guard lock(mutex_);
+    webLogin_.reset();
+    webLogin_ = webremote::begin(transport, clock_());
+    return webLogin_->url;
+}
+
+void Account::finishWebSignIn(HttpsTransport& transport, const std::string& code, const std::string& state) {
+    std::lock_guard lock(mutex_);
+    if (!webLogin_ || webLogin_->expiresAt <= clock_()) {
+        webLogin_.reset();
+        throw std::runtime_error("The XboxWebRemote sign-in request has expired");
+    }
+    if (code.empty() || state != webLogin_->state) throw std::runtime_error("The Xbox sign-in callback does not match this session");
+    auto login = std::move(*webLogin_);
+    webLogin_.reset();
+    const auto response = parse(transport.send(webremote::tokenRequest({
+        {"code", code}, {"code_verifier", login.verifier}, {"grant_type", "authorization_code"},
+        {"redirect_uri", webremote::redirectUri}, {"scope", webremote::scope}})), "XboxWebRemote code exchange");
+    SavedTokens next;
+    next.refreshToken = response.value("refresh_token", "");
+    next.accessToken = response.value("access_token", "");
+    next.accessExpiresAt = clock_() + response.value("expires_in", 3600);
+    next.webRemoteProof = std::move(login.proof);
+    if (next.accessToken.empty() || next.refreshToken.empty()) throw std::runtime_error("XboxWebRemote sign-in returned no OAuth tokens");
+    const auto result = parse(webremote::authorize(transport, next.webRemoteProof, login.device,
+        next.accessToken, login.sessionId, clock_()), "SISU authorization").at("UserToken");
+    auto user = result.value("Token", "");
+    if (user.empty()) throw std::runtime_error("SISU authorization returned no user token");
+    if (!saveTokens(file_, next)) throw std::runtime_error("Cannot save the Xbox sign-in securely");
+    tokens_ = std::move(next);
+    signedIn_ = true;
+    userToken_ = std::move(user);
+    userTokenExpiresAt_ = parseTime(result.value("NotAfter", ""));
+    if (!userTokenExpiresAt_) userTokenExpiresAt_ = clock_() + 300;
+    streaming_.reset();
+}
+
 // Caller holds mutex_.
 std::string Account::userAccessToken(HttpsTransport& transport) {
     if (!tokens_) throw std::runtime_error("not signed in");
     if (!tokens_->accessToken.empty() && tokens_->accessExpiresAt - 60 > clock_()) return tokens_->accessToken;
-    const HttpsResponse response = transport.send(formPost("login.microsoftonline.com", "/consumers/oauth2/v2.0/token",
-        form({{"client_id", kMsalClientId}, {"grant_type", "refresh_token"}, {"refresh_token", tokens_->refreshToken}, {"scope", kScope}})));
+    const auto request = tokens_->webRemoteProof.empty()
+        ? formPost("login.microsoftonline.com", "/consumers/oauth2/v2.0/token",
+            form({{"client_id", kMsalClientId}, {"grant_type", "refresh_token"}, {"refresh_token", tokens_->refreshToken}, {"scope", kScope}}))
+        : webremote::tokenRequest({{"grant_type", "refresh_token"}, {"refresh_token", tokens_->refreshToken}, {"scope", webremote::scope}});
+    const HttpsResponse response = transport.send(request);
     if (response.status == 400 || response.status == 401) {
         // The refresh token is no longer accepted (password changed, signed out elsewhere, 90 days unused).
         tokens_.reset();
@@ -262,6 +308,17 @@ std::string Account::userAccessToken(HttpsTransport& transport) {
 std::string Account::xstsUserToken(HttpsTransport& transport) {
     if (!userToken_.empty() && userTokenExpiresAt_ - 60 > clock_()) return userToken_;
     const std::string access = userAccessToken(transport);
+    if (!tokens_->webRemoteProof.empty()) {
+        const auto& proof = tokens_->webRemoteProof;
+        const auto device = webremote::deviceToken(transport, proof, clock_());
+        const auto user = parse(webremote::authorize(transport, proof, device, access, {}, clock_()),
+                                "SISU authorization").at("UserToken");
+        userToken_ = user.value("Token", "");
+        userTokenExpiresAt_ = parseTime(user.value("NotAfter", ""));
+        if (!userTokenExpiresAt_) userTokenExpiresAt_ = clock_() + 300;
+        if (userToken_.empty()) throw std::runtime_error("SISU authorization returned no user token");
+        return userToken_;
+    }
     const json body = {{"Properties", {{"AuthMethod", "RPS"}, {"RpsTicket", "d=" + access}, {"SiteName", "user.auth.xboxlive.com"}}},
                        {"RelyingParty", "http://auth.xboxlive.com"}, {"TokenType", "JWT"}};
     const json j = parse(transport.send(xblPost("user.auth.xboxlive.com", "/user/authenticate", body)), "Xbox Live user authentication");
@@ -288,10 +345,24 @@ std::optional<StreamingAccess> Account::tryRenewStreamingAccess(std::string_view
 
 // Caller holds mutex_.
 StreamingAccess Account::fetchStreamingAccess(HttpsTransport& transport) {
-    const std::string user = xstsUserToken(transport);
-    const json authorize = {{"Properties", {{"SandboxId", "RETAIL"}, {"UserTokens", json::array({user})}}},
-                            {"RelyingParty", "http://gssv.xboxlive.com/"}, {"TokenType", "JWT"}};
-    const json xsts = parse(transport.send(xblPost("xsts.auth.xboxlive.com", "/xsts/authorize", authorize)), "Xbox Live authorization");
+    const auto getXsts = [&] {
+        const std::string user = xstsUserToken(transport);
+        const json authorize = {{"Properties", {{"SandboxId", "RETAIL"}, {"UserTokens", json::array({user})}}},
+                                {"RelyingParty", "http://gssv.xboxlive.com/"}, {"TokenType", "JWT"}};
+        const auto request = tokens_->webRemoteProof.empty()
+            ? xblPost("xsts.auth.xboxlive.com", "/xsts/authorize", authorize)
+            : webremote::xstsRequest(tokens_->webRemoteProof, authorize.dump(), clock_());
+        return transport.send(request);
+    };
+    auto response = getXsts();
+    if (response.status == 401 && !tokens_->webRemoteProof.empty()) {
+        const auto details = json::parse(response.body, nullptr, false);
+        if (details.is_object() && details.value("XErr", uint64_t(0)) == 2148916258ULL) {
+            userToken_.clear();
+            response = getXsts();
+        }
+    }
+    const json xsts = parse(response, "Xbox Live authorization");
     const std::string gssv = xsts.value("Token", "");
     if (gssv.empty()) throw std::runtime_error("Xbox Live authorization returned no token");
 
@@ -306,6 +377,7 @@ StreamingAccess Account::fetchStreamingAccess(HttpsTransport& transport) {
     const json j = parse(transport.send(request), "streaming sign-in");
 
     StreamingAccess access;
+    access.webRemote = !tokens_->webRemoteProof.empty();
     access.gsToken = j.value("gsToken", "");
     access.expiresAt = clock_() + j.value("durationInSeconds", 3600);
     try {
@@ -328,10 +400,15 @@ std::string Account::transferToken() {
     std::lock_guard lock(mutex_);
     if (!tokens_) throw std::runtime_error("not signed in");
     userAccessToken(*http_);   // keeps the refresh token current
-    const json j = parse(http_->send(formPost("login.live.com", "/oauth20_token.srf",
-        form({{"client_id", kMsalClientId}, {"scope", "service::http://Passport.NET/purpose::PURPOSE_XBOX_CLOUD_CONSOLE_TRANSFER_TOKEN"},
-              {"grant_type", "refresh_token"}, {"refresh_token", tokens_->refreshToken}}))), "console transfer token");
-    const std::string token = j.value("access_token", "");
+    constexpr auto transferScope = "service::http://Passport.NET/purpose::PURPOSE_XBOX_CLOUD_CONSOLE_TRANSFER_TOKEN";
+    const bool web = !tokens_->webRemoteProof.empty();
+    const auto request = web
+        ? webremote::tokenRequest({{"scope", transferScope}, {"grant_type", "refresh_token"}, {"refresh_token", tokens_->refreshToken}})
+        : formPost("login.live.com", "/oauth20_token.srf", form({{"client_id", kMsalClientId}, {"scope", transferScope},
+            {"grant_type", "refresh_token"}, {"refresh_token", tokens_->refreshToken}}));
+    const json j = parse(http_->send(request), "console transfer token");
+    auto token = web ? j.value("lpt", "") : std::string{};
+    if (token.empty()) token = j.value("access_token", "");
     if (token.empty()) throw std::runtime_error("console transfer token missing");
     return token;
 }

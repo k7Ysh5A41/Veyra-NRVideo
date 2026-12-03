@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "veyra/xbox/Https.h"
+#include "veyra/xbox/WebRemoteAuth.h"
 
 namespace veyra::xbox {
 
@@ -40,6 +41,7 @@ struct StreamingAccess {
     std::string gsToken;           // bearer token for the streaming API
     std::string regionName;
     int64_t expiresAt = 0;         // unix seconds
+    bool webRemote = false;
 };
 
 // The persisted part of a sign-in.
@@ -48,6 +50,7 @@ struct SavedTokens {
     std::string accessToken;
     int64_t accessExpiresAt = 0;
     std::string userHash;          // uhs, for display / diagnostics only
+    std::string webRemoteProof{};  // valid only for XAL sign-in, stored with DPAPI
 };
 
 std::filesystem::path dataDirectory();   // %LOCALAPPDATA%\Veyra\xbox (VEYRA_XBOX_DATA overrides, for tests)
@@ -68,6 +71,8 @@ public:
     DeviceCode beginSignIn();
     SignInPoll pollSignIn(const DeviceCode& code, std::string* detail = nullptr);
 
+    std::string beginWebSignIn(HttpsTransport& transport);
+    void finishWebSignIn(HttpsTransport& transport, const std::string& code, const std::string& state);
     // A streaming token for the home (console) offering. Refreshes everything that has expired.
     // Throws ServiceError / NetworkError / std::runtime_error.
     StreamingAccess streamingAccess();
@@ -90,6 +95,7 @@ private:
     std::filesystem::path file_;
     mutable std::mutex mutex_;
     std::optional<SavedTokens> tokens_;
+    std::optional<webremote::Login> webLogin_;
     std::atomic<bool> signedIn_{false};
     std::string userToken_;          // user.auth.xboxlive.com
     int64_t userTokenExpiresAt_ = 0;
