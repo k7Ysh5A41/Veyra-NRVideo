@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/xboxwebremote-overlay.yml'
       - 'src/xbox/**'
+      - 'CMakeLists.txt'
       - 'scripts/ci/portable-ffmpeg/**'
       - 'src/ui/XboxModel.cpp'
       - 'qml/Veyra/XboxSourceDialog.qml'
@@ -119,10 +120,13 @@ jobs:
             -DVEYRA_CUDA_DRIVER_INCLUDE_DIR=C:/cuda-hdr/nvidia/cuda_runtime/include `
             "-DCMAKE_PREFIX_PATH=$cmakePath"
 
-      - name: Compile Veyra and run Xbox protocol tests
+      - name: Compile and run Xbox protocol tests
         run: |
-          cmake --build C:\b --parallel 2 --target veyra_xbox_tests veyra_qml_ui
+          cmake --build C:\b --parallel 2 --target veyra_xbox_tests
           & C:\b\veyra_xbox_tests.exe
+
+      - name: Compile Veyra
+        run: cmake --build C:\b --parallel 2 --target veyra_qml_ui
 
       - name: Package the portable overlay
         run: |
