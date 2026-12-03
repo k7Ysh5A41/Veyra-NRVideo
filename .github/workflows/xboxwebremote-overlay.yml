@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/xboxwebremote-overlay.yml'
       - 'src/xbox/**'
+      - 'scripts/ci/portable-ffmpeg/**'
       - 'src/ui/XboxModel.cpp'
       - 'qml/Veyra/XboxSourceDialog.qml'
   workflow_dispatch:
@@ -14,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: xboxwebremote-overlay-${{ github.ref }}
+  group: xboxwebremote-overlay-portable-deps-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -80,48 +81,19 @@ jobs:
           path: ~\.cargo\bin\cargo-c*
           key: cargo-c-${{ env.CARGO_C_VERSION }}-v1
 
-      - name: Fetch vcpkg at the builtin-baseline and prepare the patched FFmpeg port
+      - name: Stage import libraries for the official Veyra 2.2.3 FFmpeg runtime
+        run: scripts/ci/portable-ffmpeg/stage.ps1 -Prefix C:\ffmpeg-portable
+
+      - name: Build Xbox and subtitle dependencies
         run: |
           git init -q C:\v
           git -C C:\v remote add origin https://github.com/microsoft/vcpkg.git
           git -C C:\v fetch -q --depth 1 origin $env:VCPKG_COMMIT
           git -C C:\v -c advice.detachedHead=false checkout -q FETCH_HEAD
           C:\v\bootstrap-vcpkg.bat -disableMetrics
-          python scripts/ci/make-ffmpeg-overlay.py C:\v . C:\vcpkg-overlay
-          $all = (Get-ChildItem C:\vcpkg-overlay -Recurse -File | Get-FileHash | ForEach-Object Hash) -join ''
-          "OVERLAY_HASH=$([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($all))))" >> $env:GITHUB_ENV
-
-      - name: Restore vcpkg binary cache
-        id: vcpkg-cache
-        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: C:\vcache
-          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.OVERLAY_HASH }}-v1
-
-      - name: Build FFmpeg 9.0.2 (slices256, deinterlace, D3D12VA reference pool), dav1d, zlib and libass
-        env:
-          VCPKG_BINARY_SOURCES: clear;files,C:\vcache,readwrite
-          VCPKG_DISABLE_METRICS: '1'
-        run: |
-          New-Item -ItemType Directory -Force C:\vcache | Out-Null
-          # --classic: vcpkg.json in the repo root would otherwise force manifest mode.
-          C:\v\vcpkg.exe install --classic --overlay-ports=C:\vcpkg-overlay --clean-after-build `
-            'ffmpeg[core,avcodec,avformat,avfilter,swresample,swscale,dav1d,zlib]:x64-windows' `
-            'libass:x64-windows-static'
           C:\v\vcpkg.exe install --classic --overlay-ports=scripts/xbox/vcpkg-overlay --clean-after-build `
             'libdatachannel[srtp]:x64-windows-static' 'opus:x64-windows-static' `
-            'nlohmann-json:x64-windows-static' 'sdl3:x64-windows-static'
-          $list = C:\v\vcpkg.exe list --classic
-          $list | Set-Content -Encoding utf8 C:\vcpkg-list.txt
-          $list | Write-Host
-          if (-not ($list -match '^ffmpeg:x64-windows')) { throw 'ffmpeg not installed' }
-
-      - name: Save vcpkg binary cache
-        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: C:\vcache
-          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.OVERLAY_HASH }}-v1
+            'nlohmann-json:x64-windows-static' 'sdl3:x64-windows-static' 'libass:x64-windows-static'
 
       - name: Stage CUDA driver headers (native VFG and VFX SR)
         run: |
@@ -141,7 +113,7 @@ jobs:
             -DVEYRA_ENABLE_NVOF=ON `
             -DVEYRA_ENABLE_EXPERIMENTAL_DLSSNR=ON `
             "-DVEYRA_DLSS_SDK_ROOT=$((Resolve-Path third_party_local/nvidia/DLSS_SDK_310.9.16).Path)" `
-            -DVEYRA_FFMPEG_ROOT=C:/v/installed/x64-windows `
+            -DVEYRA_FFMPEG_ROOT=C:/ffmpeg-portable `
             -DVEYRA_LIBASS_ROOT=C:/v/installed/x64-windows-static `
             -DVEYRA_LIBDOVI_ROOT=C:/dovi `
             -DVEYRA_CUDA_DRIVER_INCLUDE_DIR=C:/cuda-hdr/nvidia/cuda_runtime/include `
